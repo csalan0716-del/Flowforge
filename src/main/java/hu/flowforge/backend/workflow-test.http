@@ -1,0 +1,12 @@
+
+### Új workflow létrehozása
+POST http://localhost:8080/api/workflows
+Content-Type: application/json
+
+{
+  "name": "Első FlowForge workflow",
+  "description": "Ez az első teszt munkafolyamatunk."
+}
+
+### Összes workflow lekérdezése
+GET http://localhost:8080/api/workflows
