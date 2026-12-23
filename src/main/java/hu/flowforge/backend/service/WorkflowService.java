@@ -29,15 +29,19 @@ public class WorkflowService {
         return workflowRepository.findById(id);
     }
 
+
     public Workflow updateWorkflow(Long id, Workflow updatedWorkflow) {
         Workflow existingWorkflow = workflowRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("Workflow not found: " + id));
 
         existingWorkflow.setName(updatedWorkflow.getName());
         existingWorkflow.setDescription(updatedWorkflow.getDescription());
+        existingWorkflow.setNodesJson(updatedWorkflow.getNodesJson());
+        existingWorkflow.setConnectionsJson(updatedWorkflow.getConnectionsJson());
 
         return workflowRepository.save(existingWorkflow);
     }
+
 
     public void deleteWorkflow(Long id) {
         workflowRepository.deleteById(id);

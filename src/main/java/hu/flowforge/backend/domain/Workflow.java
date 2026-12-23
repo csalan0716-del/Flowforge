@@ -20,13 +20,24 @@ public class Workflow {
     @Column(nullable = false)
     private LocalDateTime createdAt;
 
+    @Lob
+    private String nodesJson;
+
+    @Lob
+    private String connectionsJson;
+
     public Workflow() {
+        this.createdAt = LocalDateTime.now();
+        this.nodesJson = "[]";
+        this.connectionsJson = "[]";
     }
 
     public Workflow(String name, String description) {
         this.name = name;
         this.description = description;
         this.createdAt = LocalDateTime.now();
+        this.nodesJson = "[]";
+        this.connectionsJson = "[]";
     }
 
     public Long getId() {
@@ -51,5 +62,21 @@ public class Workflow {
 
     public LocalDateTime getCreatedAt() {
         return createdAt;
+    }
+
+    public String getNodesJson() {
+        return nodesJson;
+    }
+
+    public void setNodesJson(String nodesJson) {
+        this.nodesJson = nodesJson;
+    }
+
+    public String getConnectionsJson() {
+        return connectionsJson;
+    }
+
+    public void setConnectionsJson(String connectionsJson) {
+        this.connectionsJson = connectionsJson;
     }
 }

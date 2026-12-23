@@ -10,7 +10,12 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/workflows")
-@CrossOrigin(origins = "http://localhost:5567")
+@CrossOrigin(origins = {
+        "http://localhost:4200",
+        "http://127.0.0.1:4200",
+        "http://localhost:5567",
+        "http://127.0.0.1:5567"
+})
 public class WorkflowController {
 
     private final WorkflowService workflowService;
