@@ -7,6 +7,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -17,7 +18,11 @@ public class CodeExecutionService {
 
     private static final String DOCKER_IMAGE = "node:22-alpine";
 
-    public String execute(String code, Object inputData) throws Exception {
+    public String execute(
+            String code,
+            Object inputData,
+            Map<Long, Object> nodeOutputs
+    ) throws Exception {
 
         ProcessBuilder processBuilder = new ProcessBuilder(
                 "docker",
@@ -45,12 +50,14 @@ public class CodeExecutionService {
 
         try (OutputStream output = process.getOutputStream()) {
             String input = """
-        {"code": %s, "input": %s}
+        {"code": %s, "input": %s, "nodes": %s}
         """.formatted(
                     new tools.jackson.databind.json.JsonMapper()
                             .writeValueAsString(code),
                     new tools.jackson.databind.json.JsonMapper()
-                            .writeValueAsString(inputData)
+                            .writeValueAsString(inputData),
+                    new tools.jackson.databind.json.JsonMapper()
+                            .writeValueAsString(nodeOutputs)
             );
 
             output.write(input.getBytes(StandardCharsets.UTF_8));

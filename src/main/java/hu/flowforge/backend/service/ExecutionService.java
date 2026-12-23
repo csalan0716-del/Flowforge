@@ -114,6 +114,7 @@ public class ExecutionService {
                             node.path("id").asLong(),
                             triggerOutput
                     );
+                    previousOutput = triggerOutput;
 
                     results.add(
                             "Manual Trigger executed successfully."
@@ -148,9 +149,22 @@ public class ExecutionService {
                                 "Code Node cannot be empty."
                         );
                     }
+                    if (previousOutput instanceof JsonNode jsonNode) {
+                        previousOutput = jsonMapper.treeToValue(
+                                jsonNode,
+                                Object.class
+                        );
+                    }
 
                     String response = codeExecutionService.execute(
                             code,
+                            previousOutput,
+                            nodeOutputs
+                    );
+                    previousOutput = jsonMapper.readTree(response).path("result");
+
+                    nodeOutputs.put(
+                            node.path("id").asLong(),
                             previousOutput
                     );
 

@@ -7,17 +7,18 @@ try {
 
     const userCode = data.code;
     const inputData = data.input;
+    const nodes = data.nodes;
 
     if (typeof userCode !== "string") {
         throw new Error("Code must be a string.");
     }
 
-    const executeCode = new Function("input", `
+    const executeCode = new Function("input", "nodes", `
     "use strict";
     ${userCode}
 `);
 
-    const result = executeCode(inputData);
+    const result = executeCode(inputData, nodes);
 
     console.log(JSON.stringify({
         success: true,
