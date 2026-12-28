@@ -29,6 +29,9 @@ public class Execution {
     @Column(columnDefinition = "TEXT")
     private String errorMessage;
 
+    @Column(columnDefinition = "TEXT")
+    private String nodeStatusesJson;
+
     public Execution() {
     }
 
@@ -88,5 +91,13 @@ public class Execution {
 
     public void setErrorMessage(String errorMessage) {
         this.errorMessage = errorMessage;
+    }
+
+    public String getNodeStatusesJson() {
+        return nodeStatusesJson;
+    }
+
+    public void setNodeStatusesJson(String nodeStatusesJson) {
+        this.nodeStatusesJson = nodeStatusesJson;
     }
 }

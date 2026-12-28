@@ -1,4 +1,3 @@
-
 package hu.flowforge.backend.service;
 
 import tools.jackson.databind.JsonNode;
@@ -12,6 +11,7 @@ import hu.flowforge.backend.repository.WorkflowRepository;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
@@ -23,6 +23,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -71,6 +72,9 @@ public class ExecutionService {
         Object previousOutput = null;
         Map<Long, Object> nodeOutputs = new HashMap<>();
 
+        Map<String, String> nodeStatuses = new LinkedHashMap<>();
+        Long currentNodeId = null;
+
         try {
 
             JsonNode nodes = jsonMapper.readTree(
@@ -93,27 +97,47 @@ public class ExecutionService {
                 );
             }
 
-            List<JsonNode> executionOrder = resolveExecutionOrder(
+            ExecutionGraph graph = buildExecutionGraph(
                     nodes,
                     connections
             );
 
-            for (JsonNode node : executionOrder) {
+            Long currentId = graph.startNodeId;
+            Set<Long> executedNodes = new HashSet<>();
 
+            while (currentId != null) {
+
+                currentNodeId = currentId;
+                nodeStatuses.put(String.valueOf(currentId), "RUNNING");
+
+                if (!executedNodes.add(currentId)) {
+                    throw new RuntimeException(
+                            "Circular connection detected during execution."
+                    );
+                }
+
+                JsonNode node = graph.nodeMap.get(currentId);
+
+                if (node == null) {
+                    throw new RuntimeException(
+                            "Execution references a missing node."
+                    );
+                }
 
                 String nodeName = node.path("name").asString();
-
+                boolean isIfNode = isIfNode(nodeName);
 
                 if ("Manual Trigger".equals(nodeName)) {
 
                     Map<String, Object> triggerOutput = new HashMap<>();
                     triggerOutput.put("triggered", true);
-                    triggerOutput.put("message", "Workflow started manually.");
-
-                    nodeOutputs.put(
-                            node.path("id").asLong(),
-                            triggerOutput
+                    triggerOutput.put(
+                            "message",
+                            "Workflow started manually."
                     );
+
+                    nodeOutputs.put(currentId, triggerOutput);
+
                     previousOutput = triggerOutput;
 
                     results.add(
@@ -128,16 +152,39 @@ public class ExecutionService {
                     String headers = node.path("headers").asString("");
                     String body = node.path("body").asString("");
 
-                    String response = executeHttpRequest(
+                    HttpResponse<String> response = executeHttpRequest(
                             method,
                             url,
                             headers,
                             body
                     );
 
+                    String responseBody = response.body();
+
+                    if (responseBody == null || responseBody.isBlank()) {
+                        previousOutput = "";
+                    } else {
+                        try {
+                            JsonNode responseJson = jsonMapper.readTree(responseBody);
+
+                            previousOutput = jsonMapper.treeToValue(
+                                    responseJson,
+                                    Object.class
+                            );
+
+                        } catch (Exception exception) {
+                            // If the response is not JSON, pass it as plain text.
+                            previousOutput = responseBody;
+                        }
+                    }
+
+                    nodeOutputs.put(currentId, previousOutput);
+
                     results.add(
                             "HTTP Request executed successfully.\n"
-                                    + response
+                                    + "HTTP Status: " + response.statusCode()
+                                    + "\nResponse body:\n"
+                                    + responseBody
                     );
 
                 } else if ("Code".equals(nodeName)) {
@@ -149,6 +196,7 @@ public class ExecutionService {
                                 "Code Node cannot be empty."
                         );
                     }
+
                     if (previousOutput instanceof JsonNode jsonNode) {
                         previousOutput = jsonMapper.treeToValue(
                                 jsonNode,
@@ -161,16 +209,43 @@ public class ExecutionService {
                             previousOutput,
                             nodeOutputs
                     );
-                    previousOutput = jsonMapper.readTree(response).path("result");
 
-                    nodeOutputs.put(
-                            node.path("id").asLong(),
-                            previousOutput
+                    JsonNode resultNode = jsonMapper.readTree(response)
+                            .path("result");
+
+                    previousOutput = jsonMapper.treeToValue(
+                            resultNode,
+                            Object.class
                     );
+
+                    nodeOutputs.put(currentId, previousOutput);
 
                     results.add(
                             "Code Node executed successfully.\n"
                                     + response
+                    );
+
+                } else if (isIfNode) {
+
+                    boolean conditionResult = evaluateCondition(
+                            node,
+                            previousOutput
+                    );
+
+                    String selectedBranch = conditionResult
+                            ? "TRUE"
+                            : "FALSE";
+
+                    Map<String, Object> ifOutput = new HashMap<>();
+                    ifOutput.put("condition", conditionResult);
+                    ifOutput.put("branch", selectedBranch);
+
+                    nodeOutputs.put(currentId, ifOutput);
+
+                    results.add(
+                            "IF Node executed successfully.\n"
+                                    + "Condition result: " + conditionResult
+                                    + "\nSelected branch: " + selectedBranch
                     );
 
                 } else {
@@ -180,12 +255,63 @@ public class ExecutionService {
                                     + nodeName
                     );
                 }
+
+                // The node completed successfully.
+                nodeStatuses.put(String.valueOf(currentId), "SUCCESS");
+
+                /*
+                 * IF nodes select exactly one outgoing branch.
+                 * Other nodes continue through their DEFAULT connection.
+                 */
+                if (isIfNode) {
+
+                    boolean conditionResult = Boolean.TRUE.equals(
+                            ((Map<?, ?>) nodeOutputs.get(currentId))
+                                    .get("condition")
+                    );
+
+                    String selectedBranch = conditionResult
+                            ? "TRUE"
+                            : "FALSE";
+
+                    String skippedBranch = conditionResult
+                            ? "FALSE"
+                            : "TRUE";
+
+                    Long skippedStartId = graph.outgoingNodes
+                            .getOrDefault(currentId, Map.of())
+                            .get(skippedBranch);
+
+                    markSkippedBranch(
+                            skippedStartId,
+                            graph.outgoingNodes,
+                            nodeStatuses,
+                            new HashSet<>()
+                    );
+
+                    currentId = graph.outgoingNodes
+                            .getOrDefault(currentId, Map.of())
+                            .get(selectedBranch);
+
+                } else {
+
+                    currentId = graph.outgoingNodes
+                            .getOrDefault(currentId, Map.of())
+                            .get("DEFAULT");
+                }
             }
 
             execution.setStatus("SUCCESS");
             execution.setOutput(String.join("\n\n", results));
 
         } catch (Exception exception) {
+
+            if (currentNodeId != null) {
+                nodeStatuses.put(
+                        String.valueOf(currentNodeId),
+                        "FAILED"
+                );
+            }
 
             execution.setStatus("FAILED");
 
@@ -200,19 +326,40 @@ public class ExecutionService {
             );
         }
 
+        try {
+            execution.setNodeStatusesJson(
+                    jsonMapper.writeValueAsString(nodeStatuses)
+            );
+        } catch (Exception statusSerializationException) {
+            execution.setNodeStatusesJson("{}");
+        }
+
         execution.setFinishedAt(LocalDateTime.now());
 
         return executionRepository.save(execution);
     }
 
-    private List<JsonNode> resolveExecutionOrder(
+    /*
+     * Builds and validates the workflow graph.
+     *
+     * Normal nodes:
+     *   one DEFAULT outgoing connection
+     *
+     * IF nodes:
+     *   one TRUE and one FALSE outgoing connection
+     *
+     * Multiple incoming connections are not supported.
+     */
+    private ExecutionGraph buildExecutionGraph(
             JsonNode nodes,
             JsonNode connections
     ) {
 
         Map<Long, JsonNode> nodeMap = new HashMap<>();
-        Map<Long, Long> nextNodeMap = new HashMap<>();
-        Set<Long> incomingNodes = new HashSet<>();
+
+        Map<Long, Map<String, Long>> outgoingNodes = new HashMap<>();
+
+        Map<Long, Integer> incomingCounts = new HashMap<>();
 
         for (JsonNode node : nodes) {
 
@@ -225,6 +372,34 @@ public class ExecutionService {
             }
 
             nodeMap.put(id, node);
+            outgoingNodes.put(id, new HashMap<>());
+            incomingCounts.put(id, 0);
+        }
+
+        Long startNodeId = null;
+
+        for (Map.Entry<Long, JsonNode> entry : nodeMap.entrySet()) {
+
+            String name = entry.getValue()
+                    .path("name")
+                    .asString();
+
+            if ("Manual Trigger".equals(name)) {
+
+                if (startNodeId != null) {
+                    throw new RuntimeException(
+                            "Only one Manual Trigger is supported."
+                    );
+                }
+
+                startNodeId = entry.getKey();
+            }
+        }
+
+        if (startNodeId == null) {
+            throw new RuntimeException(
+                    "The workflow must contain a Manual Trigger node."
+            );
         }
 
         for (JsonNode connection : connections) {
@@ -245,68 +420,77 @@ public class ExecutionService {
                 );
             }
 
-            if (nextNodeMap.containsKey(from)) {
+            String sourceName = nodeMap.get(from)
+                    .path("name")
+                    .asString();
+
+            boolean sourceIsIf = isIfNode(sourceName);
+
+            String branch = connection.path("branch").asString("");
+
+            String connectionKey;
+
+            if (sourceIsIf) {
+
+                if (!"TRUE".equals(branch)
+                        && !"FALSE".equals(branch)) {
+                    throw new RuntimeException(
+                            "IF Node connections must have a TRUE or FALSE branch."
+                    );
+                }
+
+                connectionKey = branch;
+
+            } else {
+
+                if (!branch.isBlank()) {
+                    throw new RuntimeException(
+                            "Only IF Nodes can have branch connections."
+                    );
+                }
+
+                connectionKey = "DEFAULT";
+            }
+
+            Map<String, Long> nodeOutgoing = outgoingNodes.get(from);
+
+            if (nodeOutgoing.containsKey(connectionKey)) {
                 throw new RuntimeException(
-                        "Multiple outgoing connections are not supported yet."
+                        "Duplicate outgoing connection: " + connectionKey
                 );
             }
 
-            if (!incomingNodes.add(to)) {
+            nodeOutgoing.put(connectionKey, to);
+
+            int incomingCount = incomingCounts.get(to) + 1;
+            incomingCounts.put(to, incomingCount);
+
+            if (incomingCount > 1) {
                 throw new RuntimeException(
                         "Multiple incoming connections are not supported yet."
                 );
             }
-
-            nextNodeMap.put(from, to);
         }
 
-        Long currentId = null;
-
-        for (Map.Entry<Long, JsonNode> entry : nodeMap.entrySet()) {
-
-            String name = entry.getValue()
-                    .path("name")
-                    .asString();
-
-            if ("Manual Trigger".equals(name)) {
-
-                if (currentId != null) {
-                    throw new RuntimeException(
-                            "Only one Manual Trigger is supported."
-                    );
-                }
-
-                currentId = entry.getKey();
-            }
-        }
-
-        if (currentId == null) {
-            throw new RuntimeException(
-                    "The workflow must contain a Manual Trigger node."
-            );
-        }
-
-        if (incomingNodes.contains(currentId)) {
+        if (incomingCounts.get(startNodeId) > 0) {
             throw new RuntimeException(
                     "Manual Trigger cannot have an incoming connection."
             );
         }
 
-        List<JsonNode> orderedNodes = new ArrayList<>();
+        /*
+         * Validate all branches, including branches that will not be
+         * selected during this particular execution.
+         */
         Set<Long> visited = new HashSet<>();
+        Set<Long> visiting = new HashSet<>();
 
-        while (currentId != null) {
-
-            if (!visited.add(currentId)) {
-                throw new RuntimeException(
-                        "Circular connection detected."
-                );
-            }
-
-            orderedNodes.add(nodeMap.get(currentId));
-
-            currentId = nextNodeMap.get(currentId);
-        }
+        validateGraph(
+                startNodeId,
+                outgoingNodes,
+                visited,
+                visiting
+        );
 
         if (visited.size() != nodeMap.size()) {
             throw new RuntimeException(
@@ -314,10 +498,342 @@ public class ExecutionService {
             );
         }
 
-        return orderedNodes;
+        return new ExecutionGraph(
+                nodeMap,
+                outgoingNodes,
+                startNodeId
+        );
     }
 
-    private String executeHttpRequest(
+    /*
+     * Marks every node in the branch that was not selected by the IF node.
+     */
+    private void markSkippedBranch(
+            Long currentId,
+            Map<Long, Map<String, Long>> outgoingNodes,
+            Map<String, String> nodeStatuses,
+            Set<Long> visited
+    ) {
+        if (currentId == null || !visited.add(currentId)) {
+            return;
+        }
+
+        nodeStatuses.putIfAbsent(
+                String.valueOf(currentId),
+                "SKIPPED"
+        );
+
+        Map<String, Long> outgoing = outgoingNodes.get(currentId);
+
+        if (outgoing == null) {
+            return;
+        }
+
+        for (Long nextId : outgoing.values()) {
+            markSkippedBranch(
+                    nextId,
+                    outgoingNodes,
+                    nodeStatuses,
+                    visited
+            );
+        }
+    }
+
+    private void validateGraph(
+            Long currentId,
+            Map<Long, Map<String, Long>> outgoingNodes,
+            Set<Long> visited,
+            Set<Long> visiting
+    ) {
+
+        if (visiting.contains(currentId)) {
+            throw new RuntimeException(
+                    "Circular connection detected."
+            );
+        }
+
+        if (visited.contains(currentId)) {
+            return;
+        }
+
+        visiting.add(currentId);
+
+        Map<String, Long> outgoing = outgoingNodes.get(currentId);
+
+        if (outgoing != null) {
+            for (Long nextId : outgoing.values()) {
+                validateGraph(
+                        nextId,
+                        outgoingNodes,
+                        visited,
+                        visiting
+                );
+            }
+        }
+
+        visiting.remove(currentId);
+        visited.add(currentId);
+    }
+
+    private boolean isIfNode(String nodeName) {
+        return nodeName != null
+                && "IF".equalsIgnoreCase(nodeName.trim());
+    }
+
+    /*
+     * Evaluates the IF condition against the previous node's output.
+     */
+    private boolean evaluateCondition(
+            JsonNode node,
+            Object input
+    ) {
+
+        String field = node.path("conditionField").asString("").trim();
+
+        String operator = node.path("conditionOperator")
+                .asString("equals");
+
+        String expectedValue = node.path("conditionValue")
+                .asString("");
+
+        if (field.isBlank()) {
+            throw new RuntimeException(
+                    "IF Node condition field cannot be empty."
+            );
+        }
+
+        Object actualValue = resolveField(input, field);
+
+        return switch (operator) {
+
+            case "equals" ->
+                    valuesEqual(actualValue, expectedValue);
+
+            case "notEquals" ->
+                    !valuesEqual(actualValue, expectedValue);
+
+            case "contains" ->
+                    containsValue(actualValue, expectedValue);
+
+            case "greaterThan" ->
+                    compareValues(actualValue, expectedValue) > 0;
+
+            case "lessThan" ->
+                    compareValues(actualValue, expectedValue) < 0;
+
+            case "isEmpty" ->
+                    isEmptyValue(actualValue);
+
+            case "isNotEmpty" ->
+                    !isEmptyValue(actualValue);
+
+            default -> throw new RuntimeException(
+                    "Unsupported IF operator: " + operator
+            );
+        };
+    }
+
+    /*
+     * Supports nested fields such as:
+     * address.city
+     * user.profile.email
+     * items.0.name
+     */
+    private Object resolveField(
+            Object source,
+            String fieldPath
+    ) {
+
+        Object current = source;
+
+        String[] parts = fieldPath.split("\\.");
+
+        for (String part : parts) {
+
+            if (current == null) {
+                return null;
+            }
+
+            if (current instanceof Map<?, ?> map) {
+                current = map.get(part);
+
+            } else if (current instanceof List<?> list) {
+
+                int index;
+
+                try {
+                    index = Integer.parseInt(part);
+                } catch (NumberFormatException exception) {
+                    return null;
+                }
+
+                if (index < 0 || index >= list.size()) {
+                    return null;
+                }
+
+                current = list.get(index);
+
+            } else if (current instanceof JsonNode jsonNode) {
+
+                if (jsonNode.isObject()) {
+                    current = jsonNode.get(part);
+                } else if (jsonNode.isArray()) {
+
+                    try {
+                        int index = Integer.parseInt(part);
+                        current = jsonNode.get(index);
+                    } catch (NumberFormatException exception) {
+                        return null;
+                    }
+
+                } else {
+                    return null;
+                }
+
+            } else {
+                return null;
+            }
+        }
+
+        if (current instanceof JsonNode jsonNode) {
+            try {
+                return jsonMapper.treeToValue(
+                        jsonNode,
+                        Object.class
+                );
+            } catch (Exception exception) {
+                return jsonNode.toString();
+            }
+        }
+
+        return current;
+    }
+
+    private boolean valuesEqual(
+            Object actualValue,
+            String expectedValue
+    ) {
+
+        if (actualValue == null) {
+            return expectedValue == null
+                    || expectedValue.isEmpty();
+        }
+
+        if (actualValue instanceof Number) {
+            try {
+                BigDecimal actual = new BigDecimal(
+                        actualValue.toString()
+                );
+
+                BigDecimal expected = new BigDecimal(expectedValue);
+
+                return actual.compareTo(expected) == 0;
+
+            } catch (NumberFormatException exception) {
+                return false;
+            }
+        }
+
+        return String.valueOf(actualValue).equals(expectedValue);
+    }
+
+    private boolean containsValue(
+            Object actualValue,
+            String expectedValue
+    ) {
+
+        if (actualValue == null) {
+            return false;
+        }
+
+        if (actualValue instanceof String stringValue) {
+            return stringValue.contains(expectedValue);
+        }
+
+        if (actualValue instanceof List<?> list) {
+            return list.stream().anyMatch(
+                    item -> valuesEqual(item, expectedValue)
+            );
+        }
+
+        if (actualValue instanceof Map<?, ?> map) {
+            return map.containsKey(expectedValue)
+                    || map.values().stream().anyMatch(
+                    item -> valuesEqual(item, expectedValue)
+            );
+        }
+
+        return false;
+    }
+
+    private int compareValues(
+            Object actualValue,
+            String expectedValue
+    ) {
+
+        if (actualValue == null) {
+            throw new RuntimeException(
+                    "Cannot compare a missing or null value."
+            );
+        }
+
+        try {
+            BigDecimal actual = new BigDecimal(
+                    actualValue.toString()
+            );
+
+            BigDecimal expected = new BigDecimal(expectedValue);
+
+            return actual.compareTo(expected);
+
+        } catch (NumberFormatException exception) {
+            throw new RuntimeException(
+                    "Greater than and less than operators require numeric values."
+            );
+        }
+    }
+
+    private boolean isEmptyValue(Object value) {
+
+        if (value == null) {
+            return true;
+        }
+
+        if (value instanceof String stringValue) {
+            return stringValue.isBlank();
+        }
+
+        if (value instanceof List<?> list) {
+            return list.isEmpty();
+        }
+
+        if (value instanceof Map<?, ?> map) {
+            return map.isEmpty();
+        }
+
+        return false;
+    }
+
+    private static class ExecutionGraph {
+
+        private final Map<Long, JsonNode> nodeMap;
+
+        private final Map<Long, Map<String, Long>> outgoingNodes;
+
+        private final Long startNodeId;
+
+        private ExecutionGraph(
+                Map<Long, JsonNode> nodeMap,
+                Map<Long, Map<String, Long>> outgoingNodes,
+                Long startNodeId
+        ) {
+            this.nodeMap = nodeMap;
+            this.outgoingNodes = outgoingNodes;
+            this.startNodeId = startNodeId;
+        }
+    }
+
+    private HttpResponse<String> executeHttpRequest(
             String method,
             String url,
             String headers,
@@ -377,9 +893,7 @@ public class ExecutionService {
                 HttpResponse.BodyHandlers.ofString()
         );
 
-        return "HTTP Status: " + response.statusCode()
-                + "\nResponse body:\n"
-                + response.body();
+        return response;
     }
 
     private void applyHeaders(
