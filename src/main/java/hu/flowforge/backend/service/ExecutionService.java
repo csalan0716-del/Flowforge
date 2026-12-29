@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 @Service
 public class ExecutionService {
@@ -56,27 +57,65 @@ public class ExecutionService {
                 .build();
     }
 
-    public Execution executeWorkflow(Long workflowId) {
-
-        Workflow workflow = workflowRepository.findById(workflowId)
-                .orElseThrow(() ->
-                        new RuntimeException(
-                                "Workflow not found: " + workflowId
-                        )
-                );
+    public Execution startWorkflow(Long workflowId) {
+        workflowRepository.findById(workflowId)
+                .orElseThrow(() -> new RuntimeException(
+                        "Workflow not found: " + workflowId
+                ));
 
         Execution execution = new Execution(workflowId);
+        execution.setNodeStatusesJson("{}");
         execution = executionRepository.save(execution);
+
+        Long executionId = execution.getId();
+
+        CompletableFuture.runAsync(
+                () -> executeWorkflowAsync(executionId, workflowId)
+        );
+
+        return execution;
+    }
+
+    public Execution getExecution(Long executionId) {
+        return executionRepository.findById(executionId)
+                .orElseThrow(() -> new RuntimeException(
+                        "Execution not found: " + executionId
+                ));
+    }
+
+    private void executeWorkflowAsync(Long executionId, Long workflowId) {
+        Execution execution = executionRepository.findById(executionId)
+                .orElseThrow(() -> new RuntimeException(
+                        "Execution not found: " + executionId
+                ));
+
+        try {
+            executeWorkflow(execution, workflowId);
+        } catch (Exception exception) {
+            execution.setStatus("FAILED");
+            execution.setErrorMessage(
+                    exception.getMessage() != null
+                            ? exception.getMessage()
+                            : "Unknown execution error."
+            );
+            execution.setFinishedAt(LocalDateTime.now());
+            executionRepository.save(execution);
+        }
+    }
+
+    private void executeWorkflow(Execution execution, Long workflowId) {
+        Workflow workflow = workflowRepository.findById(workflowId)
+                .orElseThrow(() -> new RuntimeException(
+                        "Workflow not found: " + workflowId
+                ));
 
         List<String> results = new ArrayList<>();
         Object previousOutput = null;
         Map<Long, Object> nodeOutputs = new HashMap<>();
-
         Map<String, String> nodeStatuses = new LinkedHashMap<>();
         Long currentNodeId = null;
 
         try {
-
             JsonNode nodes = jsonMapper.readTree(
                     workflow.getNodesJson()
             );
@@ -106,9 +145,13 @@ public class ExecutionService {
             Set<Long> executedNodes = new HashSet<>();
 
             while (currentId != null) {
-
                 currentNodeId = currentId;
-                nodeStatuses.put(String.valueOf(currentId), "RUNNING");
+
+                nodeStatuses.put(
+                        String.valueOf(currentId),
+                        "RUNNING"
+                );
+                persistNodeStatuses(execution, nodeStatuses);
 
                 if (!executedNodes.add(currentId)) {
                     throw new RuntimeException(
@@ -128,7 +171,6 @@ public class ExecutionService {
                 boolean isIfNode = isIfNode(nodeName);
 
                 if ("Manual Trigger".equals(nodeName)) {
-
                     Map<String, Object> triggerOutput = new HashMap<>();
                     triggerOutput.put("triggered", true);
                     triggerOutput.put(
@@ -137,7 +179,6 @@ public class ExecutionService {
                     );
 
                     nodeOutputs.put(currentId, triggerOutput);
-
                     previousOutput = triggerOutput;
 
                     results.add(
@@ -145,10 +186,8 @@ public class ExecutionService {
                     );
 
                 } else if ("HTTP Request".equals(nodeName)) {
-
                     String method = node.path("method").asString("GET");
                     String url = node.path("url").asString();
-
                     String headers = node.path("headers").asString("");
                     String body = node.path("body").asString("");
 
@@ -165,7 +204,9 @@ public class ExecutionService {
                         previousOutput = "";
                     } else {
                         try {
-                            JsonNode responseJson = jsonMapper.readTree(responseBody);
+                            JsonNode responseJson = jsonMapper.readTree(
+                                    responseBody
+                            );
 
                             previousOutput = jsonMapper.treeToValue(
                                     responseJson,
@@ -188,7 +229,6 @@ public class ExecutionService {
                     );
 
                 } else if ("Code".equals(nodeName)) {
-
                     String code = node.path("code").asString("");
 
                     if (code.isBlank()) {
@@ -226,7 +266,6 @@ public class ExecutionService {
                     );
 
                 } else if (isIfNode) {
-
                     boolean conditionResult = evaluateCondition(
                             node,
                             previousOutput
@@ -249,22 +288,23 @@ public class ExecutionService {
                     );
 
                 } else {
-
                     throw new RuntimeException(
                             "Node execution is not supported yet: "
                                     + nodeName
                     );
                 }
 
-                // The node completed successfully.
-                nodeStatuses.put(String.valueOf(currentId), "SUCCESS");
+                nodeStatuses.put(
+                        String.valueOf(currentId),
+                        "SUCCESS"
+                );
+                persistNodeStatuses(execution, nodeStatuses);
 
                 /*
                  * IF nodes select exactly one outgoing branch.
                  * Other nodes continue through their DEFAULT connection.
                  */
                 if (isIfNode) {
-
                     boolean conditionResult = Boolean.TRUE.equals(
                             ((Map<?, ?>) nodeOutputs.get(currentId))
                                     .get("condition")
@@ -288,13 +328,13 @@ public class ExecutionService {
                             nodeStatuses,
                             new HashSet<>()
                     );
+                    persistNodeStatuses(execution, nodeStatuses);
 
                     currentId = graph.outgoingNodes
                             .getOrDefault(currentId, Map.of())
                             .get(selectedBranch);
 
                 } else {
-
                     currentId = graph.outgoingNodes
                             .getOrDefault(currentId, Map.of())
                             .get("DEFAULT");
@@ -305,7 +345,6 @@ public class ExecutionService {
             execution.setOutput(String.join("\n\n", results));
 
         } catch (Exception exception) {
-
             if (currentNodeId != null) {
                 nodeStatuses.put(
                         String.valueOf(currentNodeId),
@@ -314,31 +353,38 @@ public class ExecutionService {
             }
 
             execution.setStatus("FAILED");
-
             execution.setErrorMessage(
                     exception.getMessage() != null
                             ? exception.getMessage()
                             : "Unknown execution error."
             );
-
             execution.setOutput(
                     String.join("\n\n", results)
             );
-        }
 
+        } finally {
+            persistNodeStatuses(execution, nodeStatuses);
+            execution.setFinishedAt(LocalDateTime.now());
+            executionRepository.save(execution);
+        }
+    }
+
+    private void persistNodeStatuses(
+            Execution execution,
+            Map<String, String> nodeStatuses
+    ) {
         try {
             execution.setNodeStatusesJson(
                     jsonMapper.writeValueAsString(nodeStatuses)
             );
-        } catch (Exception statusSerializationException) {
-            execution.setNodeStatusesJson("{}");
+            executionRepository.save(execution);
+        } catch (Exception exception) {
+            throw new RuntimeException(
+                    "Could not save node execution statuses.",
+                    exception
+            );
         }
-
-        execution.setFinishedAt(LocalDateTime.now());
-
-        return executionRepository.save(execution);
     }
-
     /*
      * Builds and validates the workflow graph.
      *
@@ -354,15 +400,11 @@ public class ExecutionService {
             JsonNode nodes,
             JsonNode connections
     ) {
-
         Map<Long, JsonNode> nodeMap = new HashMap<>();
-
         Map<Long, Map<String, Long>> outgoingNodes = new HashMap<>();
-
         Map<Long, Integer> incomingCounts = new HashMap<>();
 
         for (JsonNode node : nodes) {
-
             long id = node.path("id").asLong(-1);
 
             if (id < 0 || nodeMap.containsKey(id)) {
@@ -379,13 +421,11 @@ public class ExecutionService {
         Long startNodeId = null;
 
         for (Map.Entry<Long, JsonNode> entry : nodeMap.entrySet()) {
-
             String name = entry.getValue()
                     .path("name")
                     .asString();
 
             if ("Manual Trigger".equals(name)) {
-
                 if (startNodeId != null) {
                     throw new RuntimeException(
                             "Only one Manual Trigger is supported."
@@ -403,7 +443,6 @@ public class ExecutionService {
         }
 
         for (JsonNode connection : connections) {
-
             long from = connection.path("from").asLong(-1);
             long to = connection.path("to").asLong(-1);
 
@@ -425,13 +464,11 @@ public class ExecutionService {
                     .asString();
 
             boolean sourceIsIf = isIfNode(sourceName);
-
             String branch = connection.path("branch").asString("");
 
             String connectionKey;
 
             if (sourceIsIf) {
-
                 if (!"TRUE".equals(branch)
                         && !"FALSE".equals(branch)) {
                     throw new RuntimeException(
@@ -442,7 +479,6 @@ public class ExecutionService {
                 connectionKey = branch;
 
             } else {
-
                 if (!branch.isBlank()) {
                     throw new RuntimeException(
                             "Only IF Nodes can have branch connections."
@@ -545,7 +581,6 @@ public class ExecutionService {
             Set<Long> visited,
             Set<Long> visiting
     ) {
-
         if (visiting.contains(currentId)) {
             throw new RuntimeException(
                     "Circular connection detected."
@@ -587,7 +622,6 @@ public class ExecutionService {
             JsonNode node,
             Object input
     ) {
-
         String field = node.path("conditionField").asString("").trim();
 
         String operator = node.path("conditionOperator")
@@ -605,7 +639,6 @@ public class ExecutionService {
         Object actualValue = resolveField(input, field);
 
         return switch (operator) {
-
             case "equals" ->
                     valuesEqual(actualValue, expectedValue);
 
@@ -643,13 +676,10 @@ public class ExecutionService {
             Object source,
             String fieldPath
     ) {
-
         Object current = source;
-
         String[] parts = fieldPath.split("\\.");
 
         for (String part : parts) {
-
             if (current == null) {
                 return null;
             }
@@ -658,7 +688,6 @@ public class ExecutionService {
                 current = map.get(part);
 
             } else if (current instanceof List<?> list) {
-
                 int index;
 
                 try {
@@ -674,11 +703,10 @@ public class ExecutionService {
                 current = list.get(index);
 
             } else if (current instanceof JsonNode jsonNode) {
-
                 if (jsonNode.isObject()) {
                     current = jsonNode.get(part);
-                } else if (jsonNode.isArray()) {
 
+                } else if (jsonNode.isArray()) {
                     try {
                         int index = Integer.parseInt(part);
                         current = jsonNode.get(index);
@@ -713,7 +741,6 @@ public class ExecutionService {
             Object actualValue,
             String expectedValue
     ) {
-
         if (actualValue == null) {
             return expectedValue == null
                     || expectedValue.isEmpty();
@@ -741,7 +768,6 @@ public class ExecutionService {
             Object actualValue,
             String expectedValue
     ) {
-
         if (actualValue == null) {
             return false;
         }
@@ -770,7 +796,6 @@ public class ExecutionService {
             Object actualValue,
             String expectedValue
     ) {
-
         if (actualValue == null) {
             throw new RuntimeException(
                     "Cannot compare a missing or null value."
@@ -794,7 +819,6 @@ public class ExecutionService {
     }
 
     private boolean isEmptyValue(Object value) {
-
         if (value == null) {
             return true;
         }
@@ -815,11 +839,8 @@ public class ExecutionService {
     }
 
     private static class ExecutionGraph {
-
         private final Map<Long, JsonNode> nodeMap;
-
         private final Map<Long, Map<String, Long>> outgoingNodes;
-
         private final Long startNodeId;
 
         private ExecutionGraph(
@@ -839,7 +860,6 @@ public class ExecutionService {
             String headers,
             String body
     ) throws Exception {
-
         String normalizedMethod = method.toUpperCase(Locale.ROOT);
 
         if (!List.of("GET", "POST", "PUT", "PATCH", "DELETE")
@@ -863,7 +883,6 @@ public class ExecutionService {
         applyHeaders(requestBuilder, headers);
 
         switch (normalizedMethod) {
-
             case "GET" -> requestBuilder.GET();
 
             case "POST" -> requestBuilder.POST(
@@ -900,7 +919,6 @@ public class ExecutionService {
             HttpRequest.Builder requestBuilder,
             String headers
     ) throws IOException {
-
         if (headers == null || headers.isBlank()) {
             return;
         }
@@ -915,7 +933,6 @@ public class ExecutionService {
 
         for (Map.Entry<String, JsonNode> entry
                 : headerNode.properties()) {
-
             String name = entry.getKey();
             String value = entry.getValue().asString();
 
@@ -933,7 +950,6 @@ public class ExecutionService {
 
     private URI validateUrl(String url)
             throws UnknownHostException {
-
         if (url == null || url.isBlank()) {
             throw new RuntimeException(
                     "HTTP Request URL cannot be empty."
@@ -994,14 +1010,12 @@ public class ExecutionService {
         }
 
         for (InetAddress address : addresses) {
-
             if (address.isAnyLocalAddress()
                     || address.isLoopbackAddress()
                     || address.isLinkLocalAddress()
                     || address.isSiteLocalAddress()
                     || address.isMulticastAddress()
                     || isUniqueLocalIpv6(address)) {
-
                 throw new RuntimeException(
                         "Private or local network addresses are not allowed."
                 );
@@ -1012,7 +1026,6 @@ public class ExecutionService {
     }
 
     private boolean isUniqueLocalIpv6(InetAddress address) {
-
         byte[] bytes = address.getAddress();
 
         return bytes.length == 16

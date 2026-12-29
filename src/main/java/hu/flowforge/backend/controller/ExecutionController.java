@@ -1,4 +1,3 @@
-
 package hu.flowforge.backend.controller;
 
 import hu.flowforge.backend.domain.Execution;
@@ -24,10 +23,13 @@ public class ExecutionController {
     }
 
     @PostMapping("/{workflowId}")
-    @ResponseStatus(HttpStatus.OK)
-    public Execution executeWorkflow(
-            @PathVariable Long workflowId
-    ) {
-        return executionService.executeWorkflow(workflowId);
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public Execution executeWorkflow(@PathVariable Long workflowId) {
+        return executionService.startWorkflow(workflowId);
+    }
+
+    @GetMapping("/{executionId}")
+    public Execution getExecution(@PathVariable Long executionId) {
+        return executionService.getExecution(executionId);
     }
 }
